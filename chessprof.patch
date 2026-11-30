@@ -1,0 +1,147 @@
+diff --git a/node_modules/@loloof64/react-native-stockfish/android/CMakeLists.txt b/node_modules/@loloof64/react-native-stockfish/android/CMakeLists.txt
+index 8b801b4..5ba8619 100644
+--- a/node_modules/@loloof64/react-native-stockfish/android/CMakeLists.txt
++++ b/node_modules/@loloof64/react-native-stockfish/android/CMakeLists.txt
+@@ -37,3 +37,12 @@ include_directories(
+             ../cpp/stockfish/src/nnue/layers
+             ../cpp/stockfish/src/syzygy
+ )
++# ChessProf (30/11/2026): só a rede PEQUENA vai no app (a grande é baixada no Wi-Fi) e o motor usa as instruções do
++# processador (NEON) nos aparelhos de 64 bits — sem isso a rede roda no modo genérico, ~7x mais lento.
++# USE_PTHREADS: threads de busca com 8 MB de pilha (como no iOS) — com a pilha padrão do Android o motor estourava
++# a pilha em posições táticas (SIGSEGV no qsearch, A30s, 30/11/2026)
++target_compile_definitions(react-native-stockfish PRIVATE NDEBUG=1 CHESSPROF_REDE_GRANDE_BAIXADA=1 USE_PTHREADS=1)
++if (ANDROID_ABI STREQUAL "arm64-v8a")
++  target_compile_definitions(react-native-stockfish PRIVATE IS_64BIT=1 USE_POPCNT=1 USE_NEON=8)
++  target_compile_options(react-native-stockfish PRIVATE -O3)
++endif()
+diff --git a/node_modules/@loloof64/react-native-stockfish/android/src/main/java/com/loloof64/reactnativestockfish/ReactNativeStockfishModule.kt b/node_modules/@loloof64/react-native-stockfish/android/src/main/java/com/loloof64/reactnativestockfish/ReactNativeStockfishModule.kt
+index 3388c19..bfb516a 100644
+--- a/node_modules/@loloof64/react-native-stockfish/android/src/main/java/com/loloof64/reactnativestockfish/ReactNativeStockfishModule.kt
++++ b/node_modules/@loloof64/react-native-stockfish/android/src/main/java/com/loloof64/reactnativestockfish/ReactNativeStockfishModule.kt
+@@ -43,13 +43,14 @@ class ReactNativeStockfishModule(reactContext: ReactApplicationContext) :
+         }
+         val output = stdoutRead()
+         if (output == null) {
+-          delay(delayTimeMs)
++          delay(10L)
+           continue
+         }
++        // ChessProf (30/11/2026): entrega o pedaço e já lê o próximo (antes: 100 ms de espera por pedaço = fila de
++        // segundos); o motor manda PEDAÇOS de linha — quem lê junta e separa pelo "\n"
+         reactApplicationContext
+           .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+           .emit("stockfish-output", output)
+-        delay(delayTimeMs)
+       }
+     }
+     errorReaderCoroutineScope.launch {
+diff --git a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/evaluate.cpp b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/evaluate.cpp
+index 221ccde..2da139e 100644
+--- a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/evaluate.cpp
++++ b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/evaluate.cpp
+@@ -59,7 +59,8 @@ Value Eval::evaluate(const Eval::NNUE::Networks&    networks,
+ 
+     assert(!pos.checkers());
+ 
+-    bool smallNet = use_smallnet(pos);
++    // ChessProf: sem a rede grande, tudo pela pequena
++    bool smallNet = use_smallnet(pos) || !networks.big.carregada();
+     int  v;
+ 
+     auto [psqt, positional] = smallNet ? networks.small.evaluate(pos, &caches.small)
+@@ -68,7 +69,7 @@ Value Eval::evaluate(const Eval::NNUE::Networks&    networks,
+     Value nnue = (125 * psqt + 131 * positional) / 128;
+ 
+     // Re-evaluate the position when higher eval accuracy is worth the time spent
+-    if (smallNet && (nnue * psqt < 0 || std::abs(nnue) < 227))
++    if (smallNet && networks.big.carregada() && (nnue * psqt < 0 || std::abs(nnue) < 227))
+     {
+         std::tie(psqt, positional) = networks.big.evaluate(pos, &caches.big);
+         nnue                       = (125 * psqt + 131 * positional) / 128;
+diff --git a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.cpp b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.cpp
+index f7d2cc6..011e2ac 100644
+--- a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.cpp
++++ b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.cpp
+@@ -44,7 +44,13 @@ namespace {
+ //     const unsigned char *const gEmbeddedNNUEEnd;     // a marker to the end
+ //     const unsigned int         gEmbeddedNNUESize;    // the size of the embedded file
+ // Note that this does not work in Microsoft Visual Studio.
+-#if !defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF)
++#if !defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF) && defined(CHESSPROF_REDE_GRANDE_BAIXADA)
++// ChessProf (30/11/2026): o app leva só a rede PEQUENA; a grande é baixada no Wi-Fi e entra por EvalFile
++const unsigned char        gEmbeddedNNUEBigData[1]   = {0x0};
++const unsigned char* const gEmbeddedNNUEBigEnd       = &gEmbeddedNNUEBigData[1];
++const unsigned int         gEmbeddedNNUEBigSize      = 1;
++INCBIN(EmbeddedNNUESmall, EvalFileDefaultNameSmall);
++#elif !defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF)
+ INCBIN(EmbeddedNNUEBig, EvalFileDefaultNameBig);
+ INCBIN(EmbeddedNNUESmall, EvalFileDefaultNameSmall);
+ #else
+@@ -240,6 +246,14 @@ void Network<Arch, Transformer>::verify(std::string evalfilePath) const {
+ 
+     if (evalFile.current != evalfilePath)
+     {
++#if defined(CHESSPROF_REDE_GRANDE_BAIXADA)
++        // ChessProf: sem a rede grande o motor SEGUE com a pequena (antes: exit = o app fechava)
++        if (evalFile.defaultName == EvalFileDefaultNameBig)
++        {
++            sync_cout << "info string ChessProf: rede grande ausente, usando a pequena" << sync_endl;
++            return;
++        }
++#endif
+         std::string msg1 =
+           "Network evaluation parameters compatible with the engine must be available.";
+         std::string msg2 = "The network file " + evalfilePath + " was not loaded successfully.";
+diff --git a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.h b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.h
+index 1520825..ca3c6a5 100644
+--- a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.h
++++ b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/network.h
+@@ -69,6 +69,8 @@ class Network {
+                             AccumulatorCaches::Cache<FTDimensions>* cache) const;
+ 
+     void          verify(std::string evalfilePath) const;
++    // ChessProf (30/11/2026): a rede foi carregada (embutida ou de arquivo)? "None" = nunca carregou
++    bool carregada() const { return evalFile.current != "None"; }
+     NnueEvalTrace trace_evaluate(const Position&                         pos,
+                                  AccumulatorCaches::Cache<FTDimensions>* cache) const;
+ 
+diff --git a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/nnue_misc.cpp b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/nnue_misc.cpp
+index 122610a..d9ef5a0 100644
+--- a/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/nnue_misc.cpp
++++ b/node_modules/@loloof64/react-native-stockfish/cpp/stockfish/src/nnue/nnue_misc.cpp
+@@ -46,7 +46,7 @@ constexpr std::string_view PieceToChar(" PNBRQK  pnbrqk");
+ void hint_common_parent_position(const Position&    pos,
+                                  const Networks&    networks,
+                                  AccumulatorCaches& caches) {
+-    if (Eval::use_smallnet(pos))
++    if (Eval::use_smallnet(pos) || !networks.big.carregada())
+         networks.small.hint_common_access(pos, &caches.small);
+     else
+         networks.big.hint_common_access(pos, &caches.big);
+diff --git a/node_modules/@loloof64/react-native-stockfish/ios/ReactNativeStockfish.mm b/node_modules/@loloof64/react-native-stockfish/ios/ReactNativeStockfish.mm
+index e9d25fa..af13008 100644
+--- a/node_modules/@loloof64/react-native-stockfish/ios/ReactNativeStockfish.mm
++++ b/node_modules/@loloof64/react-native-stockfish/ios/ReactNativeStockfish.mm
+@@ -75,14 +75,17 @@ - (void)startTimerForStdoutReading {
+     stdoutTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+     dispatch_source_set_timer(stdoutTimer,
+                               dispatch_time(DISPATCH_TIME_NOW, 0), // Start immediately
+-                              0.1 * NSEC_PER_SEC,                  // 100 ms inteval
++                              0.01 * NSEC_PER_SEC,                 // 10 ms (ChessProf)
+                               0);                                  // Tolerance
+ 
+     dispatch_source_set_event_handler(stdoutTimer, ^{
+-        const char *output = reactnativestockfish::stockfish_stdout_read();
+-        if (output) {
++        // ChessProf (30/11/2026): a leitura ESPERA o próximo pedaço; entrega cada pedaço assim que chega (antes: 1 linha
++        // a cada 100 ms = fila de segundos). A fila é própria, então esperar aqui não trava nada.
++        const char *output;
++        while ((output = reactnativestockfish::stockfish_stdout_read())) {
++            NSString *linha = [NSString stringWithUTF8String:output]; // PEDAÇO de linha: quem lê junta e separa pelo "\n" do motor
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                [self sendEventWithName:@"stockfish-output" body:@(output)];
++                [self sendEventWithName:@"stockfish-output" body:linha];
+             });
+         }
+     });
